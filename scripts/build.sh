@@ -28,19 +28,28 @@ export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$root/=" CXXFLAGS="${CXXFLAGS:-} -f
 cd "$root/harness"
 host=$(rustc -vV | sed -n 's/^host: //p')
 case "$target" in
-  aarch64-linux-android)
+  *-linux-android)
     : "${ANDROID_NDK_HOME:?set it to NDK $ANDROID_NDK_VERSION}"
-    export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-    openssl="$root/.openssl-android"
-    sh "$root/scripts/android-openssl.sh" "$openssl"
+    case "$target" in
+      aarch64-linux-android) abi=arm64-v8a ;;
+      x86_64-linux-android)  abi=x86_64 ;;
+      *) echo "no Android ABI for $target" >&2; exit 1 ;;
+    esac
+    export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" LBUG_ANDROID_ABI="$abi" LBUG_ANDROID_API="$ANDROID_API"
+    openssl="$root/.openssl-android-$abi"
+    sh "$root/scripts/android-openssl.sh" "$openssl" "$abi"
     export OPENSSL_ROOT_DIR="$openssl" OPENSSL_DIR="$openssl" OPENSSL_STATIC=1
-    export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$root/android/android.toolchain.cmake"
-    # The test is built, not run: no hosted runner runs arm64 Android code.
-    cargo ndk -t arm64-v8a -P "$ANDROID_API" test --release --no-run
+    # The cmake crate reads the toolchain file from CMAKE_TOOLCHAIN_FILE_<target>.
+    export "CMAKE_TOOLCHAIN_FILE_$(echo "$target" | tr - _)=$root/android/android.toolchain.cmake"
+    # Built, not run here: scripts/check-mee-pdn-android.sh runs Android code
+    # on a device or an emulator.
+    cargo ndk -t "$abi" -P "$ANDROID_API" test --release --no-run
     ;;
   *-apple-*)
     OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
-    export OPENSSL_ROOT_DIR OPENSSL_DIR="$OPENSSL_ROOT_DIR"
+    # CMake and cc take the oldest macOS to build for from this variable;
+    # scripts/check-archive.py holds every object of the archive to it.
+    export OPENSSL_ROOT_DIR OPENSSL_DIR="$OPENSSL_ROOT_DIR" MACOSX_DEPLOYMENT_TARGET
     cargo test --release --target "$target" $( [ "$target" = "$host" ] || echo --no-run )
     ;;
   *)

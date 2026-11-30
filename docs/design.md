@@ -30,14 +30,25 @@ The `lbug` crate, though, already knows how to use a release: given `LBUG_GITHUB
 
 ### Targets
 
-| Rust target | archive | used by | built on | smoke test runs on |
+| Rust target | archive | used by | built on | tested on |
 |---|---|---|---|---|
 | `x86_64-unknown-linux-gnu` | `liblbug-static-linux-x86_64-compat.tar.gz` | developers and mee-pdn's CI | Linux x86-64 runner | the runner |
 | `aarch64-unknown-linux-gnu` | `liblbug-static-linux-aarch64-compat.tar.gz` | ARM Linux hosts | Linux arm64 runner | the runner |
 | `aarch64-apple-darwin` | `liblbug-static-osx-arm64.tar.gz` | developers on a Mac | macOS arm64 runner | the runner |
 | `aarch64-linux-android` | `liblbug-static-android-arm64.tar.gz` | the phone apps | Linux x86-64 runner with the NDK | a phone, before the release is published (below) |
+| `x86_64-linux-android` | `liblbug-static-android-x86_64.tar.gz` | apps on the Android emulator | Linux x86-64 runner with the NDK | an x86_64 emulator on the runner, at API 24 |
 
-The Linux archives carry upstream's `compat` name, the variant the crate asks for by default; no `perf` variant is built. A Linux archive needs a C++ library and a C library at least as new as the runner's (Ubuntu 24.04), which mee-pdn's CI and developer machines have. iOS and Windows are left out: nothing that links the engine builds for them yet. Adding a target is a line in the workflow's matrix and one in `scripts/package.sh`.
+The Linux archives carry upstream's `compat` name, the variant the crate asks for by default: `compat` runs on any x86-64 or arm64 processor, while upstream's `perf` variant also uses 16-byte atomic operations. No `perf` variant is built. iOS and Windows are left out: nothing that links the engine builds for them yet. Adding a target is a line in the workflow's matrix and one in `scripts/package.sh`.
+
+### What linking an archive needs
+
+| archive | needs at least | set by |
+|---|---|---|
+| Linux | glibc 2.38 and the libstdc++ of GCC 13.2 (`GLIBCXX_3.4.32`): Ubuntu 24.04, Debian 13, Fedora 39 or newer | LadybugDB's C++20 code |
+| macOS | macOS 13.3 | `MACOSX_DEPLOYMENT_TARGET` in `pins.env` |
+| Android | API level 24 | `ANDROID_API` in `pins.env` |
+
+LadybugDB uses `std::format` and `std::to_chars` throughout, which need the libstdc++ of GCC 13. That sets the Linux floor, and building against an older glibc would gain nothing: the four functions that need glibc 2.38 (`__isoc23_strtol` and its relatives) come with every system that ships GCC 13's libstdc++, and the rest of the engine needs glibc 2.33. `scripts/check-archive.py` measures both from the archive's undefined symbols when it is packed, records them in `BUILD-INFO.json`, and fails the build if they exceed `LINUX_GLIBC_MAX` and `LINUX_GLIBCXX_MAX`, so a runner image that moves to a newer compiler cannot raise the floor unnoticed. For macOS it checks that every object in the archive is built for `MACOSX_DEPLOYMENT_TARGET`. A Rust build that links the macOS archive sets the same `MACOSX_DEPLOYMENT_TARGET` or a later one; with Rust's default, the linker warns once for every object.
 
 ### One archive per target
 
@@ -55,7 +66,7 @@ LICENSES/            LadybugDB, its extensions, its bundled libraries, OpenSSL
 
 The vector extension's archive is merged into `liblbug.a`. The `lbug` crate links `liblbug.a` whole (`+whole-archive`), so the extension's objects, and the registration that loads it with the database, reach every binary built against the crate, an Android library included, with nothing for the consumer to add.
 
-`BUILD-INFO.json` records the release tag, the target, the `lbug` crate version and its crates.io checksum, the extensions commit, the patches, the CMake build type, `rustc` and the C++ compiler, and for Android the NDK version, the API level and the C++ library (`c++_shared`).
+`BUILD-INFO.json` records the release tag, the target, what linking the archive needs (above), the `lbug` crate version and its crates.io checksum, the extensions commit, the patches, the CMake build type, `rustc` and the C++ compiler, and for Android the NDK version, the API level and the C++ library (`c++_shared`).
 
 **Example:** the Android archive of `v0.22.1-mee.1` records `lbug` 0.22.1, extensions commit `119912e604ebbaad64072a701698d6fcf4140051`, NDK 27.1.12297006, API 24 and `c++_shared`. An app built with another NDK major version links another C++ library and must not use it.
 
@@ -78,7 +89,16 @@ A release is tagged `v<LadybugDB version>-mee.<n>`, for example `v0.22.1-mee.1`;
 - **Two patches**, both applied by `scripts/assemble-source.sh`, both worth offering upstream:
   - The C API swaps a database's and a connection's handle with `std::atomic_ref`, which the NDK's C++ library lacks; where it is missing, the compiler's own `__atomic_exchange_n` does the same (`scripts/lbug_ndk_atomic_ref.py`).
   - The extensions' CMake writes each archive into the source tree, where one target's build overwrites another's; the patch writes it into the build directory as `libvector_static.a`.
-- **Toolchains:** the Rust toolchain mee-pdn uses (`harness/rust-toolchain.toml`), the NDK version and API level, OpenSSL for Android (built by the `openssl-src` crate at the version `pins.env` names, as Rust's `openssl` crate builds it), and the runner images.
+- **Toolchains:** the Rust toolchain mee-pdn uses (`harness/rust-toolchain.toml`), the NDK version and API level, the macOS deployment target, OpenSSL for Android, and the runner images. OpenSSL is built by the `openssl-src` crate at the version `pins.env` names, as Rust's `openssl` crate builds it, through the small project in `android/openssl`, whose `Cargo.lock` fixes every crate that build runs.
+- **The crates that run during the build**, fixed by `harness/Cargo.lock` and `android/openssl/Cargo.lock`: the `cc`, `cmake` and `cxx-build` crates and their dependencies compile and drive the engine's build, so they are as much an input as the engine's source.
+
+### The quarantine
+
+Every crate version in the two lockfiles, and the extensions commit, must be at least 7 days older than the commit a release is built from (`QUARANTINE_DAYS` in `pins.env`). A compromised release, published with a stolen token or by a maintainer turned hostile, is usually found and yanked within days, and the quarantine keeps it out of a release for that time. mee-pdn applies the same rule to its own `Cargo.lock`. `scripts/check-pin-ages.py` reads each version's publish time from the crates.io index (its `pubtime` field) and the commit's date from GitHub, and the release workflow runs it before anything is built.
+
+**Example:** `v0.22.1-mee.1` was built before the check existed, from a commit of 2026-11-27, and its lockfile held `cc` 1.12.0, published that morning, and four other crates under 7 days old. `v0.22.1-mee.2` pins `cc` 1.11.3 (2026-11-20) instead; the check run against `mee.1`'s commit names all five.
+
+A lockfile is regenerated with `cargo update`, then any version the check refuses is moved back with `cargo update -p <crate> --precise <version>` to the newest one outside the quarantine.
 
 ### Built through the `lbug` crate itself
 
@@ -88,16 +108,24 @@ For Android the build goes through `cargo ndk`, with the NDK's CMake toolchain w
 
 ### Checked before it is published
 
-`harness/tests/vector.rs` opens a database, creates a vector index, adds three vectors and checks the two nearest come back in order. Each job runs it where the runner can run the target's code: Linux x86-64, Linux arm64 and macOS. A job whose test fails publishes nothing.
+Two test suites run against every archive whose code a runner can run: Linux x86-64, Linux arm64 and macOS. A job whose tests fail publishes nothing.
 
-Android cannot run on a hosted runner. The workflow therefore creates a **draft** release; drafts stay editable. Before publishing, a person builds the graph query engine's vector-index test (mee-pdn's `crates/graph-query-engine/tests/vector_index.rs`) for arm64 against the draft's Android archive and runs it on a phone over `adb`. Publishing the draft makes the release immutable: from then on its assets and its tag cannot change.
+- `harness/tests/vector.rs`, a smoke test, opens a database, creates a vector index, adds three vectors and checks the two nearest come back in order.
+- mee-pdn's `graph-query-engine` tests, about 50 of them, run against the packed archive by `scripts/check-mee-pdn.sh`: it fetches mee-pdn at `MEE_PDN_COMMIT` and points the `lbug` crate at the archive through `LBUG_LIBRARY_DIR` and `LBUG_INCLUDE_DIR`. They exercise the archive the way its main consumer does: bulk loads, catch-up, queries, the vector index.
+
+Android code runs on a hosted runner only in an emulator, and an emulator needs KVM, which only the x86-64 Linux runners offer: the arm64 Linux runners do not expose it, and the macOS runners allow no nested virtualisation. So the x86_64 Android archive is tested on the runner: `scripts/android-emulator.sh` boots an x86_64 emulator at API 24, the oldest level the archives claim, and `scripts/check-mee-pdn-android.sh` builds mee-pdn's `graph-query-engine` tests for it against the archive and runs them over `adb`. That checks everything the Android build does differently from the desktop ones (the NDK, the `atomic_ref` patch, OpenSSL for Android, `c++_shared`, bionic), on another processor than the phones'.
+
+The arm64 archive, the one the phones run, is checked on a phone. The workflow therefore creates a **draft** release; drafts stay editable. Before publishing, a person runs the same script with the phone attached, against the draft's arm64 archive: `sh scripts/check-mee-pdn-android.sh <unpacked archive> arm64-v8a`. Publishing the draft makes the release immutable: from then on its assets and its tag cannot change.
 
 ### The workflow, in order
 
 1. A push of a tag `v*-mee.*` starts `.github/workflows/release.yml`.
-2. One job per target checks the tag against `pins.env`, builds, runs the smoke test where it can, packs the archive, and attests its provenance.
-3. A last job collects the archives, writes `SHA256SUMS`, and creates the draft release with all of them.
-4. A person checks the Android archive on a phone and publishes the draft.
+2. A first job checks the tag against `pins.env` and every pin against the quarantine.
+3. One job per target builds, runs the smoke test where it can, packs the archive (checking what linking it needs), runs mee-pdn's tests against it where it can (on an emulator for x86_64 Android), and attests its provenance.
+4. A last job collects the archives, writes `SHA256SUMS`, and creates the draft release with all of them.
+5. A person checks the arm64 Android archive on a phone and publishes the draft.
+
+Started by hand from the Actions tab, the same workflow is a dry run: it checks the pins, builds and tests every target, and keeps the archives as the run's artifacts, but attests nothing and creates no release. A dry run before tagging finds what would fail the release, and its arm64 Android artifact can go through the phone check before the tag exists.
 
 The repository's settings turn on immutable releases and protect `v*` tags.
 
@@ -138,10 +166,21 @@ The `lbug` crate picks an archive by the build machine's system, so a build for 
 | the crate's `build.rs`, linking the extension's archive | nothing: the extension is inside `liblbug.a` |
 | `[profile.dev.package.lbug] opt-level = 3` | nothing: the engine arrives optimized |
 
+## Advisories
+
+A consuming workspace's `cargo deny` sees the `lbug` crate and nothing compiled into an archive: not the engine's bundled C++ libraries (each named in the archive's `LICENSES/`), not the vector extension, and not OpenSSL in the Android archive. Their advisories are this repository's to follow, from LadybugDB's security advisories on GitHub, the extensions repository, OpenSSL's vulnerability list, and the bundled libraries' own projects.
+
+An advisory is answered the way mee-pdn answers one for a crate:
+
+- **It reaches an archive** (the affected code is compiled in, and the engine can reach it): a new `-mee.<n>` release takes the fix at once, even inside the quarantine, together with a review of the fix's diff, recorded in the release's notes. A fix answering an advisory is where a backdoor would ride, because the advisory makes the upgrade look mandatory; the review is what lets it in early.
+- **It reaches none**: the fix waits for the quarantine like any update, and the advisory is listed below with why it does not apply and the date its fix clears the quarantine. By that date the fix is taken, or the entry is argued again with a new date.
+
+No advisory is listed yet.
+
 ## Upgrading LadybugDB
 
-1. Here: change `pins.env` and `harness/Cargo.toml` to the new version and the extensions commit LadybugDB pins, regenerate `harness/Cargo.lock`, check that both patches still apply or are no longer needed, and push a tag `v<new version>-mee.1`.
-2. Here: check the draft's Android archive on a phone, then publish it.
+1. Here: change `pins.env` and `harness/Cargo.toml` to the new version and the extensions commit LadybugDB pins, regenerate `harness/Cargo.lock` within the quarantine, check that both patches still apply or are no longer needed, run the workflow by hand as a dry run, and push a tag `v<new version>-mee.1`.
+2. Here: check the draft's arm64 Android archive on a phone, then publish it.
 3. In mee-pdn: change `lbug = "=<new version>"` in the crate's `Cargo.toml` and `LBUG_VERSION` in `.cargo/config.toml`, in one pull request, so the crate's bindings and the library they link come from the same version. Other workspaces that link the engine follow.
 
 A mismatch between the bindings and the archive shows at compile or link time, never silently: the bindings compile against the archive's own headers.
@@ -161,5 +200,6 @@ Once a LadybugDB release carries all of it, mee-pdn's `.cargo/config.toml` names
 - **Who administers the repository**: turns on immutable releases, protects `v*` tags, and publishes drafts after the phone check.
 - **Who contacts LadybugDB's maintainers**, and whether a shared community channel exists.
 - **The repository's name.** `MeeFoundation/ladybug` carries upstream's name, which can read as a fork; the README says what it is, but a name such as `ladybug-builds` would say it before anyone opens it. Renaming changes `LBUG_GITHUB_REPOSITORY` in every workspace that names this repository.
-- **Targets beyond the four above**: iOS when an iOS app links the engine, Windows, and `x86_64-linux-android` for the emulator.
-- **Archive size.** The Linux engine archive is about 150 MB before compression; how much CI caching matters follows from the compressed size.
+- **Targets beyond the five above**: iOS when an iOS app links the engine, and Windows.
+- **OpenSSL for Android after 3.6.3.** The `openssl-src` crate's last OpenSSL 3 release is 300.6.1+3.6.3 (2026-06-09); its later releases pack OpenSSL 4.0. A fix for OpenSSL 3.6 would therefore need another way to build OpenSSL, or a move to 4.0, which LadybugDB has not been tried against. When the OpenSSL project ends its support for 3.6 decides how soon.
+- **mee-pdn's commit for the tests.** `MEE_PDN_COMMIT` points at a commit of mee-pdn's `draft/graph-query-engine` branch, since the crate is not on mee-pdn's `main` yet. Once it is, the pin moves to a commit on `main`, which stays fetchable after the branch is deleted.

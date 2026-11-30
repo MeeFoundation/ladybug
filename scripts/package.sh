@@ -7,7 +7,8 @@
 #                     crate links it whole, so the extension is linked too
 #   lbug.h, lbug.hpp  the C API and the single-file C++ header
 #   libssl.a, libcrypto.a, on Android: OpenSSL 3, which the platform lacks
-#   BUILD-INFO.json   what the archive was built from and with
+#   BUILD-INFO.json   what the archive was built from and with, and what it
+#                     needs from the system that links it (check-archive.py)
 #   LICENSES/         LadybugDB's, its extensions', its bundled libraries', OpenSSL's
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,13 +25,11 @@ case "$target" in
   aarch64-apple-darwin)      name=liblbug-static-osx-arm64 ;;
   x86_64-apple-darwin)       name=liblbug-static-osx-x86_64 ;;
   aarch64-linux-android)     name=liblbug-static-android-arm64 ;;
+  x86_64-linux-android)      name=liblbug-static-android-x86_64 ;;
   *) echo "no archive name for $target" >&2; exit 1 ;;
 esac
 
-case "$target" in
-  aarch64-linux-android) dir=target/aarch64-linux-android ;;
-  *) dir=target/$target ;;
-esac
+dir=target/$target
 built=$(ls -td "$root/harness/$dir"/release/build/lbug-*/out/build/src 2>/dev/null | while read -r d; do
   [ -f "$d/liblbug.a" ] && [ -f "$d/libvector_static.a" ] && { echo "$d"; break; }
 done)
@@ -44,7 +43,7 @@ case "$target" in
   *-apple-*) libtool -static -o "$stage/liblbug.a" "$built/liblbug.a" "$built/libvector_static.a" ;;
   *)
     ar=ar
-    if [ "$target" = aarch64-linux-android ]; then
+    if [ "${target%-linux-android}" != "$target" ]; then
       ar=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-ar | head -1)
     fi
     printf 'create %s\naddlib %s\naddlib %s\nsave\nend\n' \
@@ -54,9 +53,15 @@ esac
 cp "$built/lbug.hpp" "$stage/"
 cp "$root/.lbug-src/src/include/c_api/lbug.h" "$stage/"
 
-if [ "$target" = aarch64-linux-android ]; then
-  cp "$root/.openssl-android/lib/libssl.a" "$root/.openssl-android/lib/libcrypto.a" "$stage/"
-  [ -f "$root/.openssl-android/LICENSE.txt" ] && cp "$root/.openssl-android/LICENSE.txt" "$stage/LICENSES/OpenSSL"
+android=
+case "$target" in
+  aarch64-linux-android) android=arm64-v8a ;;
+  x86_64-linux-android)  android=x86_64 ;;
+esac
+if [ -n "$android" ]; then
+  openssl="$root/.openssl-android-$android"
+  cp "$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a" "$stage/"
+  [ -f "$openssl/LICENSE.txt" ] && cp "$openssl/LICENSE.txt" "$stage/LICENSES/OpenSSL"
   # The NDK's CMake toolchain compiles with -g whatever the build type; like
   # the other targets' archives, this one carries no debug information.
   strip=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)
@@ -70,19 +75,23 @@ for license in "$root"/.lbug-src/third_party/*/LICENSE*; do
   cp "$license" "$stage/LICENSES/third_party-$lib"
 done
 
+requires=$(python3 -I "$root/scripts/check-archive.py" "$target" "$stage/liblbug.a")
+
 checksum=$(awk '/^name = "lbug"$/ {found=1} found && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' "$root/harness/Cargo.lock")
 case "$target" in
-  aarch64-linux-android) cxx="$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/clang++ | head -1) --version" ;;
+  *-linux-android) cxx="$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/clang++ | head -1) --version" ;;
   *) cxx="c++ --version" ;;
 esac
-android=null
-if [ "$target" = aarch64-linux-android ]; then
-  android="{\"ndk\": \"$ANDROID_NDK_VERSION\", \"api\": $ANDROID_API, \"stl\": \"c++_shared\", \"openssl_src\": \"$OPENSSL_SRC_VERSION\"}"
+if [ -n "$android" ]; then
+  android="{\"abi\": \"$android\", \"ndk\": \"$ANDROID_NDK_VERSION\", \"api\": $ANDROID_API, \"stl\": \"c++_shared\", \"openssl_src\": \"$OPENSSL_SRC_VERSION\"}"
+else
+  android=null
 fi
 cat > "$stage/BUILD-INFO.json" <<JSON
 {
   "tag": "$tag",
   "target": "$target",
+  "requires": $requires,
   "lbug_crate": {"version": "$LBUG_VERSION", "crates_io_checksum": "$checksum"},
   "extensions_commit": "$EXTENSIONS_COMMIT",
   "static_extensions": ["vector"],
